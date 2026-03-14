@@ -1,146 +1,99 @@
-from flask import Flask,render_template,request
-from flask_cors import CORS
-import os
-import pickle
+# application.py
 import pandas as pd
-import numpy as np
-import os
-import pickle
-from sklearn.model_selection import train_test_split    
+from flask import Flask, render_template, request, jsonify
+from flask_cors import CORS
 
-from sklearn.linear_model import LinearRegression
+from config import CSV_PATH, DEBUG, PORT, HOST, get_logger
+from services.prediction_service import CarPriceModelManager
+from utils.validators import validate_prediction_input
 
-# Train and save the model if it doesn't exist
-if not os.path.exists("LinearRegressionmodel.pkl"):
-    model = LinearRegression()
-    # Load dataset
-    data_path = "Cleaned_Car_data.csv"
-    if os.path.exists(data_path):
-        car = pd.read_csv(data_path)
-    else:
-        raise FileNotFoundError("Dataset file 'Cleaned_Car_data.csv' not found!")
+# Professional logging
+logger = get_logger(__name__)
 
-    # Features & Target
-    X = car[['name', 'company', 'year', 'kms_driven', 'fuel_type']]
-    y = car['Price']  # Change this if your target column is different
+app = Flask(__name__)
+CORS(app)
 
-    # Convert categorical data to numbers
-    X = pd.get_dummies(X, drop_first=True)
+from utils.responses import success_response, error_response
+from services.metadata_service import MetadataService
 
-    # Train-test split
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+# Service Layer Orchestration
+try:
+    model_manager = CarPriceModelManager()
+    metadata_service = MetadataService()
+    logger.info("System: Professional service layer initialized.")
+except Exception as e:
+    logger.critical(f"System boot failed: {e}")
+    model_manager = None
+    metadata_service = None
 
-    # Train the model
-    model.fit(X_train, y_train)
-    with open("LinearRegressionmodel.pkl", 'wb') as file:
-        pickle.dump(model, file)
+@app.route("/health")
+def health():
+    """System health monitor."""
+    status = "healthy" if model_manager and model_manager.model is not None else "degraded"
+    return success_response(data={"status": status, "version": "2.1.0-pro"})
 
-# import os
-
-# model_path = "/absolute/path/to/LinearRegressionmodel.pkl"  # Update the correct path
-# if os.path.exists(model_path):
-#     with open(model_path, 'rb') as file:
-#         model = pickle.load(file)
-# else:
-#     print("Model file not found!")
-
-
-app=Flask(__name__)
-cors=CORS(app)
-
-import os
-
-# Ensure model file exists
-model_path = "LinearRegressionmodel.pkl"
-if os.path.exists(model_path):
-    model = pickle.load(open(model_path, 'rb'))
-else:
-    raise FileNotFoundError("Model file 'LinearRegressionmodel.pkl' not found!")
-
-# Ensure dataset file exists
-data_path = "Cleaned_Car_data.csv"
-if os.path.exists(data_path):
-    car = pd.read_csv(data_path)
-else:
-    raise FileNotFoundError("Dataset file 'Cleaned_Car_data.csv' not found!")
-
-
-# Features & Target
-X = car[['name', 'company', 'year', 'kms_driven', 'fuel_type']]
-y = car['Price']  # Change this if your target column is different
-
-# Convert categorical data to numbers
-X = pd.get_dummies(X, drop_first=True)
-
-# Train-test split (used only for ensuring column consistency)
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-
-
-
-@app.route('/',methods=['GET','POST'])
+@app.route("/")
 def index():
-    companies=sorted(car['company'].unique())
-    car_models=sorted(car['name'].unique())
-    year=sorted(car['year'].unique(),reverse=True)
-    fuel_type=car['fuel_type'].unique()
+    """Main landing page route."""
+    companies = metadata_service.get_all_companies() if metadata_service else []
+    return render_template("index.html", companies=companies)
 
-    companies.insert(0,'Select Company')
-    return render_template('index.html',companies=companies, car_models=car_models, years=year,fuel_types=fuel_type)
+@app.route("/get_models", methods=["GET"])
+def get_models():
+    """API endpoint for dynamic model filtering."""
+    company = request.args.get("company")
+    if not company:
+        return error_response("Company parameter is required.")
+    models = metadata_service.get_models(company) if metadata_service else []
+    return success_response(data={"models": models})
 
+@app.route("/get_fuel_types", methods=["GET"])
+def get_fuel_types():
+    """API endpoint for intelligent fuel type filtering."""
+    model = request.args.get("model")
+    if not model:
+        return error_response("Model parameter is required.")
+    fuels = metadata_service.get_fuel_types(model) if metadata_service else []
+    return success_response(data={"fuel_types": fuels}) 
 
-# @app.route('/predict',methods=['POST'])
-# @cross_origin()
-# def predict():
+@app.route("/get_years", methods=["GET"])
+def get_years():
+    """API endpoint for real-world production timeline filtering."""
+    model = request.args.get("model")
+    if not model:
+        return error_response("Model parameter is required.")
+    years = metadata_service.get_years(model) if metadata_service else []
+    return success_response(data={"years": years})
 
-#     company=request.form.get('company')
-
-#     car_model=request.form.get('car_models')
-#     year=int(request.form.get('year'))
-#     fuel_type=request.form.get('fuel_type')
-#     kms_driven=int(request.form.get('kilo_driven'))
-
-#     prediction=model.predict(pd.DataFrame(columns=['name', 'company', 'year', 'kms_driven', 'fuel_type'],
-#                               data=np.array([car_model,company,year,kms_driven,fuel_type]).reshape(1, 5)))
-
-#     print(request.form)
-#     return str(np.round(prediction[0],2))
-
-@app.route('/predict', methods=['POST'])
+@app.route("/predict", methods=["POST"])
 def predict():
+    """
+    Primary Prediction Endpoint.
+    Implements strict validation and delegates inference to the ModelManager.
+    """
+    if not model_manager or model_manager.model is None:
+        return error_response("Inference Engine is offline.", code=503)
+
     try:
-        # Get user input
-        # Get user input
-        company = request.form.get('company')
-        car_model = request.form.get('car_models')
-        year = int(request.form.get('year'))
-        fuel_type = request.form.get('fuel_type')
-        kms_driven = int(request.form.get('kilo_driven'))
-        # Convert categorical data to match training model
-        input_data = pd.get_dummies(input_data)
-        # Convert categorical data to match training model
-        input_data = pd.get_dummies(input_data)
+        raw_data = request.form.to_dict()
+        logger.info(f"Traffic: Prediction request received for {raw_data.get('name')}")
 
-        # Convert categorical data to match training model
-        input_data = pd.get_dummies(input_data)
+        # Step 1: Professional Validation Layer
+        cleaned_data, validation_errors = validate_prediction_input(raw_data, None)
+        if validation_errors:
+            logger.warning(f"Validation Failure: {validation_errors}")
+            return error_response("Validation failed.", code=400, errors=validation_errors)
 
-        # Ensure columns match training data
-        missing_cols = set(X_train.columns) - set(input_data.columns)
-        for col in missing_cols:
-            input_data[col] = 0  # Add missing columns
-
-        # Make sure column order is the same
-        input_data = input_data[X_train.columns]
-
-        # Predict
-        prediction = model.predict(input_data)
-
-        return str(np.round(prediction[0], 2))
+        # Step 2: Inference via Service Layer
+        result = model_manager.predict(cleaned_data)
+        
+        logger.info(f"Traffic: Prediction success. Result: {result}")
+        return success_response(data={"estimated_price": result})
 
     except Exception as e:
-        return f"🚨 Error: {str(e)}"
+        logger.exception("Traffic: Internal failure during prediction cycle.")
+        return error_response("Internal system error occurred.", code=500)
 
-
-
-
-if __name__=='__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    logger.info(f"System: Starting Professional Car Price Predictor on {HOST}:{PORT}")
+    app.run(debug=DEBUG, port=PORT, host=HOST)
